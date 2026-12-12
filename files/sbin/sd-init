@@ -1,0 +1,274 @@
+#!/bin/sh
+# sd-init v0.2：V4 USB（默认）/ MMC 启动介质发现，RO FAT 交接。
+# 保留 /sbin/sd-init 入口名称及 BOOT_DEV/BOOT_MNT 契约。
+# 不写入启动介质，不启动后台设备管理程序，不自动跨介质回退。
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+export PATH LC_ALL
+umask 022
+
+# BEGIN boot-discovery policy (pure selection helpers, independently tested)
+sd_init_parse_cmdline() {
+    sd_init_media=usb
+    sd_init_uuid=
+    sd_init_seen_media=0
+    sd_init_seen_uuid=0
+    set -f
+    for sd_init_arg in $1; do
+        case "$sd_init_arg" in
+            pogowrt.boot=*)
+                [ "$sd_init_seen_media" -eq 0 ] || { set +f; return 1; }
+                sd_init_seen_media=1
+                sd_init_media=${sd_init_arg#*=}
+                case "$sd_init_media" in usb|mmc) ;; *) set +f; return 1 ;; esac
+                ;;
+            pogowrt.boot_uuid=*)
+                [ "$sd_init_seen_uuid" -eq 0 ] || { set +f; return 1; }
+                sd_init_seen_uuid=1
+                sd_init_uuid=${sd_init_arg#*=}
+                case "$sd_init_uuid" in
+                    [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+                    *) set +f; return 1 ;;
+                esac
+                sd_init_uuid=$(printf '%s' "$sd_init_uuid" | tr 'a-f' 'A-F')
+                ;;
+            pogowrt.boot|pogowrt.boot_uuid) set +f; return 1 ;;
+        esac
+    done
+    set +f
+}
+# Identify the transport through actual sysfs ancestor subsystem links.
+# sdX is also used by SATA/iSCSI and does not by itself identify USB.
+sd_init_partition_media() {
+    [ -f "$1/partition" ] || return 1
+    sd_init_ancestor=$(readlink -f "$1") || return 1
+    case "$sd_init_ancestor" in "$2/devices/"*) ;; *) return 1 ;; esac
+    while [ "$sd_init_ancestor" != "$2/devices" ]; do
+        if [ -L "$sd_init_ancestor/subsystem" ]; then
+            sd_init_bus=$(readlink -f "$sd_init_ancestor/subsystem") || return 1
+            case "$sd_init_bus" in
+                "$2/bus/usb") printf '%s\n' usb; return 0 ;;
+                "$2/bus/mmc") printf '%s\n' mmc; return 0 ;;
+            esac
+        fi
+        sd_init_ancestor=${sd_init_ancestor%/*}
+    done
+    return 1
+}
+# Match LABEL=BOOT and optional UUID; distinguish wrong filesystem type.
+sd_init_match_boot() {
+    [ "$1" = BOOT ] || return 1
+    if [ -n "$4" ]; then
+        [ "$(printf '%s' "$3" | tr 'a-f' 'A-F')" = "$4" ] || return 1
+    fi
+    [ "$2" = vfat ] || return 2
+}
+# END boot-discovery policy
+
+if [ "$$" -ne 1 ]; then
+    printf '[sd-init] 必须由内核作为 PID 1 调用，停止执行。\n' >&2
+    exit 1
+fi
+
+set -u
+sd_init_stage='入口检查'
+sd_init_error='尚未完成向 FAT 脚本的交接'
+
+# exec 成功时本 trap 不运行；失败或意外退出时保留 PID 1。
+trap '
+    sd_init_status=$?
+    trap - 0 HUP INT TERM
+    set +e
+    set +u
+    printf "\n[sd-init] 启动停止：阶段=%s；状态=%s\n" \
+        "$sd_init_stage" "$sd_init_status" >&2
+    printf "[sd-init] 原因：%s\n" "$sd_init_error" >&2
+    printf "[sd-init] 进入串口维修循环；退出子 shell 后仍保留 PID 1。\n" >&2
+    while :; do
+        if [ -c /dev/console ]; then
+            /bin/sh -i < /dev/console > /dev/console 2>&1
+        else
+            /bin/sh -i
+        fi
+        printf "\n[sd-init] 维修 shell 已退出，稍后重新打开。\n" >&2
+        sleep 1
+    done
+' 0
+trap 'sd_init_error="启动收到中断信号"; exit 1' HUP INT TERM
+
+printf '\n[sd-init 01/07] 检查启动工具\n'
+for sd_init_tool in mkdir mount mknod chmod awk modprobe uname tr sleep readlink stat; do
+    if ! sd_init_tool_path=$(command -v "$sd_init_tool" 2>&1); then
+        sd_init_error="缺少启动工具：$sd_init_tool"
+        exit 1
+    fi
+done
+if [ ! -x /usr/sbin/blkid ]; then
+    sd_init_error='缺少 /usr/sbin/blkid，请在构建时选入 blkid 软件包及依赖'
+    exit 1
+fi
+if ! sd_init_blkid_version=$(/usr/sbin/blkid --version 2>&1); then
+    printf '%s\n' "$sd_init_blkid_version" >&2
+    sd_init_error='blkid 无法运行，请检查其动态库和软件包完整性'
+    exit 1
+fi
+
+sd_init_stage='准备临时虚拟文件系统'
+sd_init_error='无法准备 proc、sysfs 或临时设备目录'
+printf '\n[sd-init 02/07] 准备临时虚拟文件系统和控制台\n'
+mkdir -p /proc /sys /dev /boot || exit 1
+if [ ! -r /proc/self/mounts ]; then
+    mount -t proc proc /proc || exit 1
+fi
+if ! awk '$2=="/sys" && $3=="sysfs" {ok=1} END {exit !ok}' \
+    /proc/self/mounts; then
+    if awk '$2=="/sys" {ok=1} END {exit !ok}' /proc/self/mounts; then
+        sd_init_error='/sys 已被其他文件系统占用'
+        exit 1
+    fi
+    mount -t sysfs sysfs /sys || exit 1
+fi
+if ! awk '$2=="/dev" && $3=="tmpfs" {ok=1} END {exit !ok}' \
+    /proc/self/mounts; then
+    if awk '$2=="/dev" {ok=1} END {exit !ok}' /proc/self/mounts; then
+        sd_init_error='/dev 已被其他文件系统占用'
+        exit 1
+    fi
+    mount -t tmpfs -o mode=0755,nosuid,size=512k tmpfs /dev || exit 1
+fi
+[ -c /dev/console ] || mknod /dev/console c 5 1 || exit 1
+[ -c /dev/null ] || mknod /dev/null c 1 3 || exit 1
+chmod 0600 /dev/console || exit 1
+chmod 0666 /dev/null || exit 1
+sd_init_error='无法连接 /dev/console'
+exec < /dev/console > /dev/console 2>&1
+
+sd_init_stage='选择启动介质并加载驱动'
+printf '\n[sd-init 03/07] 选择 USB/MMC 启动介质，加载存储和 FAT 驱动\n'
+sd_init_error='无法读取或解析内核启动参数 pogowrt.boot / pogowrt.boot_uuid'
+IFS= read -r sd_init_cmdline < /proc/cmdline || exit 1
+sd_init_parse_cmdline "$sd_init_cmdline" || exit 1
+printf '[sd-init] 启动介质=%s；指定 UUID=%s\n' "$sd_init_media" "${sd_init_uuid:-未指定}"
+sd_init_modules="/lib/modules/$(uname -r)"
+case "$sd_init_media" in
+    mmc) sd_init_driver_list='mmc_core mmc_block mvsdio' ;;
+    usb) sd_init_driver_list='usb-common usbcore ehci-hcd ehci-platform ehci-orion xhci-hcd xhci-pci xhci-plat-hcd scsi_common scsi_mod sd_mod usb-storage uas' ;;
+esac
+# OpenWrt modprobe resolves installed module dependencies. Controller probe
+# may legitimately fail on a V4 variant lacking that controller; do not make
+# an unrelated controller a prerequisite for the selected media.
+for sd_init_module in $sd_init_driver_list nls_base nls_cp437 nls_iso8859-1 fat vfat; do
+    sd_init_sysname=$(printf '%s' "$sd_init_module" | tr '-' '_')
+    [ ! -d "/sys/module/$sd_init_sysname" ] || continue
+    if [ ! -f "$sd_init_modules/$sd_init_module.ko" ]; then
+        sd_init_alt=$(printf '%s' "$sd_init_module" | tr '_' '-')
+        if [ ! -f "$sd_init_modules/$sd_init_alt.ko" ]; then
+            sd_init_alt=$sd_init_sysname
+            if [ ! -f "$sd_init_modules/$sd_init_alt.ko" ]; then
+                printf '[sd-init] 无独立模块文件（可能内建或不适用）：%s\n' "$sd_init_module"
+                continue
+            fi
+        fi
+        sd_init_module=$sd_init_alt
+    fi
+    if ! modprobe -v "$sd_init_module"; then
+        printf '[sd-init] 模块加载失败：%s；继续检查实际设备和文件系统能力。\n' "$sd_init_module" >&2
+    fi
+done
+
+sd_init_stage='发现 LABEL=BOOT'
+printf '\n[sd-init 04/07] %s：完整 15 秒发现窗口，拒绝多个匹配分区\n' "$sd_init_media"
+sd_init_error='无法读取内核运行时间'
+IFS=' ' read -r sd_init_uptime sd_init_unused < /proc/uptime || exit 1
+sd_init_deadline=$(( ${sd_init_uptime%%.*} + 15 ))
+BOOT_DEV=
+while :; do
+    sd_init_matches=0
+    BOOT_DEV=
+    for sd_init_partition in /sys/class/block/*; do
+        [ -f "$sd_init_partition/partition" ] || continue
+        sd_init_found_media=$(sd_init_partition_media "$sd_init_partition" /sys) || continue
+        [ "$sd_init_found_media" = "$sd_init_media" ] || continue
+        sd_init_name=${sd_init_partition##*/}
+        sd_init_device="/dev/$sd_init_name"
+        sd_init_error="无法准备设备节点：$sd_init_device"
+        IFS=: read -r sd_init_major sd_init_minor \
+            < "$sd_init_partition/dev" || exit 1
+        [ ! -L "$sd_init_device" ] || exit 1
+        if [ ! -b "$sd_init_device" ]; then
+            [ ! -e "$sd_init_device" ] || exit 1
+            mknod "$sd_init_device" b "$sd_init_major" "$sd_init_minor" || exit 1
+        fi
+        sd_init_id=$(stat -L -c '%t:%T' "$sd_init_device") || exit 1
+        [ "$sd_init_id" = "$(printf '%x:%x' "$sd_init_major" "$sd_init_minor")" ] || exit 1
+        # Read superblock directly; neither enumeration order nor cached names
+        # authorize selecting a boot partition.
+        sd_init_probe=$(/usr/sbin/blkid -p -s LABEL -s TYPE -s UUID -o export \
+            "$sd_init_device" 2>/dev/null) || continue
+        sd_init_label=$(printf '%s\n' "$sd_init_probe" | awk -F= '$1=="LABEL" {print substr($0,7)}')
+        sd_init_type=$(printf '%s\n' "$sd_init_probe" | awk -F= '$1=="TYPE" {print substr($0,6)}')
+        sd_init_found_uuid=$(printf '%s\n' "$sd_init_probe" | awk -F= '$1=="UUID" {print substr($0,6)}')
+        sd_init_match_boot "$sd_init_label" "$sd_init_type" "$sd_init_found_uuid" "$sd_init_uuid"
+        sd_init_match_rc=$?
+        case "$sd_init_match_rc" in
+            0) ;;
+            1) continue ;;
+            *) sd_init_error="匹配的 LABEL=BOOT 不是 vfat：$sd_init_device ($sd_init_type)"; exit 1 ;;
+        esac
+        sd_init_matches=$((sd_init_matches + 1))
+        BOOT_DEV=$sd_init_device
+        sd_init_boot_id=$sd_init_id
+    done
+    if [ "$sd_init_matches" -gt 1 ]; then
+        sd_init_error="发现多个匹配的 $sd_init_media BOOT 分区，拒绝选择；请指定唯一 UUID"
+        exit 1
+    fi
+    sd_init_error='无法读取内核运行时间'
+    IFS=' ' read -r sd_init_uptime sd_init_unused < /proc/uptime || exit 1
+    if [ "${sd_init_uptime%%.*}" -ge "$sd_init_deadline" ]; then
+        [ "$sd_init_matches" -eq 1 ] && break
+        sd_init_error="等待结束，未发现匹配的 $sd_init_media BOOT 分区"
+        exit 1
+    fi
+    sleep 1 || exit 1
+done
+printf '[sd-init] BOOT 设备：%s；dev=%s\n' "$BOOT_DEV" "$sd_init_boot_id"
+
+sd_init_stage='只读挂载 BOOT'
+printf '\n[sd-init 05/07] 只读挂载 BOOT 到 /boot\n'
+BOOT_MNT=/boot
+if awk '$2=="/boot" {ok=1} END {exit !ok}' /proc/self/mounts; then
+    sd_init_error='/boot 已有挂载，拒绝重复叠加'
+    exit 1
+fi
+sd_init_error='BOOT 设备在挂载前发生变化'
+[ ! -L "$BOOT_DEV" ] && [ -b "$BOOT_DEV" ] &&
+    [ "$(stat -L -c '%t:%T' "$BOOT_DEV")" = "$sd_init_boot_id" ] || exit 1
+[ "$(sd_init_partition_media "/sys/class/block/${BOOT_DEV##*/}" /sys)" = "$sd_init_media" ] || exit 1
+sd_init_error='BOOT 的 FAT 文件系统挂载失败'
+mount -t vfat -o ro,codepage=437,iocharset=iso8859-1 \
+    "$BOOT_DEV" "$BOOT_MNT" || exit 1
+sd_init_error='BOOT 挂载结果不符合 vfat、只读和设备来源约定'
+awk -v expected="$BOOT_DEV" '
+    $1==expected && $2=="/boot" && $3=="vfat" &&
+        $4 ~ /(^|,)ro(,|$)/ {ok=1}
+    END {exit !ok}
+' /proc/self/mounts || exit 1
+
+sd_init_stage='检查 FAT 启动脚本'
+printf '\n[sd-init 06/07] 检查 FAT 分区内 /boot/init\n'
+sd_init_script="$BOOT_MNT/boot/init"
+if [ ! -f "$sd_init_script" ] || [ ! -r "$sd_init_script" ] || \
+    [ ! -s "$sd_init_script" ]; then
+    sd_init_error="启动脚本不是可读的非空普通文件：$sd_init_script"
+    exit 1
+fi
+sd_init_error="FAT 启动脚本语法检查失败：$sd_init_script"
+/bin/sh -n "$sd_init_script" || exit 1
+
+sd_init_stage='交接给 FAT 启动脚本'
+sd_init_error="无法执行 FAT 启动脚本：$sd_init_script"
+printf '\n[sd-init 07/07] PID 1 交接给 %s\n' "$sd_init_script"
+export BOOT_DEV BOOT_MNT
+exec /bin/sh "$sd_init_script"

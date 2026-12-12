@@ -1,0 +1,564 @@
+#!/bin/sh
+# single-fat-loop init v0.1；由 sd-init 执行，保持 PID 1。
+# FAT 内部路径 /boot/init；早期运行路径 /boot/boot/init。
+# 无函数；BOOT 转为 RW；不格式化、不清空 upper、不处理 swap。
+# 实验版：关机只观测 loop/FAT，不宣称外层已安全卸载（L07）。
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+export PATH LC_ALL
+umask 022
+if [ "$$" -ne 1 ]; then
+    printf '[boot-init] 必须作为 PID 1 执行。\n' >&2
+    exit 1
+fi
+set -u
+boot_init_stage='入口检查'
+boot_init_error='尚未完成根目录交接'
+boot_init_mode=single-fat-loop
+boot_init_normal_image=/openwrt/pogowrt.squashfs
+boot_init_overlay_image=/openwrt/overlay.img
+boot_init_upper_rel=/p1-root/upper
+boot_init_work_rel=/p1-root/work
+boot_init_rom=/mnt/root-ro
+boot_init_data=/mnt/root-data
+boot_init_root=/newroot
+boot_init_tmp=/tmp/boot-init.single-fat-loop.v01
+
+# 终止性失败保留现场；退出维修 shell 后重新打开。
+trap '
+    boot_init_status=$?
+    trap - 0 HUP INT TERM
+    set +e
+    set +u
+    printf "\n[boot-init] 启动停止：模式=%s；阶段=%s；状态=%s\n" \
+        "$boot_init_mode" "$boot_init_stage" "$boot_init_status" >&2
+    printf "[boot-init] 原因：%s\n" "$boot_init_error" >&2
+    cd /
+    [ -r /proc/self/mounts ] || mount -t proc proc /proc
+    if [ -r /proc/self/mounts ]; then
+        awk '\''$2=="/sys" {ok=1} END {exit !ok}'\'' /proc/self/mounts ||
+            mount -t sysfs sysfs /sys
+        awk '\''$2=="/dev" {ok=1} END {exit !ok}'\'' /proc/self/mounts ||
+            mount -t tmpfs -o mode=0755,nosuid,size=512k tmpfs /dev
+    fi
+    [ -c /dev/console ] || mknod /dev/console c 5 1
+    [ -c /dev/null ] || mknod /dev/null c 1 3
+    printf "[boot-init] 保留挂载和 Loop，进入维修循环；不自动重试。\n" >&2
+    while :; do
+        /bin/sh -i < /dev/console > /dev/console 2>&1
+        printf "\n[boot-init] 维修 shell 已退出，重新打开。\n" >&2
+        sleep 1
+    done
+' 0
+trap 'boot_init_error="启动收到中断信号"; exit 1' HUP INT TERM
+
+printf '\n[boot-init 01/08] 核对交接并准备基本设备\n'
+for boot_init_tool in awk cat chmod chown cmp insmod mkdir mknod mount \
+    modprobe mv readlink rm sleep stat sync umount uname; do
+    command -v "$boot_init_tool" >/dev/null 2>&1 || {
+        boot_init_error="缺少工具：$boot_init_tool"; exit 1;
+    }
+done
+if [ "${BOOT_MNT:-}" != /boot ] || [ -z "${BOOT_DEV:-}" ] ||
+    [ ! -b "${BOOT_DEV:-}" ]; then
+    boot_init_error='BOOT_DEV 或 BOOT_MNT 不符合约定'; exit 1
+fi
+boot_init_error='早期挂载不符合约定'
+awk -v boot="$BOOT_DEV" '
+    $1==boot && $2=="/boot" && $3=="vfat" && $4 ~ /(^|,)ro(,|$)/ {b=1}
+    $2=="/proc" && $3=="proc" {p=1}
+    $2=="/sys" && $3=="sysfs" {s=1}
+    $2=="/dev" && $3=="tmpfs" {d=1}
+    END {exit !(b && p && s && d)}
+' /proc/self/mounts || exit 1
+boot_init_boot_mm=$(awk '$5=="/boot" {print $3; exit}' /proc/self/mountinfo)
+[ -n "$boot_init_boot_mm" ] || exit 1
+[ -x /usr/sbin/blkid ] || {
+    boot_init_error='缺少 /usr/sbin/blkid'; exit 1;
+}
+[ -x /usr/sbin/losetup ] || {
+    boot_init_error='缺少 /usr/sbin/losetup'; exit 1;
+}
+boot_init_help=$(/bin/busybox switch_root --help 2>&1)
+case "$boot_init_help" in
+    *'Usage: switch_root '*) ;;
+    *) boot_init_error='BusyBox 缺少 switch_root'; exit 1 ;;
+esac
+for boot_init_spec in console:5:1:600 null:1:3:666 urandom:1:9:666; do
+    IFS=: read -r boot_init_name boot_init_major boot_init_minor boot_init_perm <<NODE
+$boot_init_spec
+NODE
+    boot_init_device="/dev/$boot_init_name"
+    boot_init_error="基本设备不符合约定：$boot_init_device"
+    if [ ! -c "$boot_init_device" ]; then
+        [ ! -e "$boot_init_device" ] && [ ! -L "$boot_init_device" ] || exit 1
+        mknod "$boot_init_device" c "$boot_init_major" "$boot_init_minor" || exit 1
+    fi
+    boot_init_id=$(stat -L -c '%t:%T' "$boot_init_device") || exit 1
+    [ "$boot_init_id" = "$(printf '%x:%x' "$boot_init_major" "$boot_init_minor")" ] || exit 1
+    chmod "$boot_init_perm" "$boot_init_device" || exit 1
+done
+cd / || exit 1
+printf '[boot-init] 5 秒内按回车进入调试 shell；超时继续。\n' > /dev/console
+if IFS= read -r -t 5 boot_init_debug_line < /dev/console; then
+    printf '[boot-init] 输入 exit 后继续启动。\n' > /dev/console
+    /bin/sh -i < /dev/console > /dev/console 2>&1
+    printf '[boot-init] 调试结束，继续启动。\n' > /dev/console
+fi
+for boot_init_path in "$boot_init_rom" "$boot_init_data" "$boot_init_root" "$boot_init_tmp"; do
+    boot_init_error="工作路径冲突：$boot_init_path"
+    [ ! -L "$boot_init_path" ] || exit 1
+    [ ! -e "$boot_init_path" ] || [ -d "$boot_init_path" ] || exit 1
+    if awk -v p="$boot_init_path" '$2==p {ok=1} END {exit !ok}' /proc/self/mounts; then
+        exit 1
+    fi
+    mkdir -p "$boot_init_path" || exit 1
+done
+boot_init_modules="/lib/modules/$(uname -r)"
+
+boot_init_stage='准备 BOOT 文件系统'
+printf '\n[boot-init 02/08] 核对镜像并将 BOOT 转为 RW\n'
+boot_init_image="$BOOT_MNT$boot_init_normal_image"
+boot_init_overlay_file="$BOOT_MNT$boot_init_overlay_image"
+boot_init_overlay_dev=/dev/loop1
+boot_init_error='镜像目录不是普通目录'
+[ ! -L "$BOOT_MNT/openwrt" ] && [ -d "$BOOT_MNT/openwrt" ] || exit 1
+for boot_init_file in "$boot_init_image" "$boot_init_overlay_file"; do
+    boot_init_error="镜像不是可读非空普通文件：$boot_init_file"
+    [ ! -L "$boot_init_file" ] && [ -f "$boot_init_file" ] &&
+        [ -r "$boot_init_file" ] && [ -s "$boot_init_file" ] || exit 1
+    boot_init_size=$(stat -c '%s' "$boot_init_file") || exit 1
+    boot_init_align=512
+    [ "$boot_init_file" != "$boot_init_image" ] || boot_init_align=4096
+    boot_init_error="镜像长度未对齐：$boot_init_file；长度=$boot_init_size"
+    [ "$((boot_init_size % boot_init_align))" -eq 0 ] || exit 1
+done
+boot_init_error='BOOT 只读挂载身份不符合约定'
+awk -v boot="$boot_init_boot_mm" -v dev="$BOOT_DEV" '
+    $5=="/boot" {
+        n++; for (i=7;i<=NF;i++) if ($i=="-") break
+        ok=($4=="/" && $3==boot && $(i+1)=="vfat" && $(i+2)==dev &&
+            $6 ~ /(^|,)ro(,|$)/ && $(i+3) ~ /(^|,)ro(,|$)/)
+    }
+    END {exit !(n==1 && ok)}
+' /proc/self/mountinfo || exit 1
+boot_init_error='BOOT 无法转为 RW 或挂载身份发生变化'
+mount -t vfat -o remount,rw "$BOOT_DEV" "$BOOT_MNT" || exit 1
+awk -v boot="$boot_init_boot_mm" -v dev="$BOOT_DEV" '
+    $5=="/boot" {
+        n++; for (i=7;i<=NF;i++) if ($i=="-") break
+        ok=($4=="/" && $3==boot && $(i+1)=="vfat" && $(i+2)==dev &&
+            $6 ~ /(^|,)rw(,|$)/ && $(i+3) ~ /(^|,)rw(,|$)/)
+    }
+    END {exit !(n==1 && ok)}
+' /proc/self/mountinfo || exit 1
+boot_init_error='overlay.img 不可写'
+[ -w "$boot_init_overlay_file" ] || exit 1
+
+boot_init_stage='准备双 Loop 设备'
+printf '\n[boot-init 03/08] loop0 RO / loop1 RW\n'
+boot_init_error='loop 驱动或两个设备不可用'
+if [ ! -d /sys/class/block/loop0 ] || [ ! -d /sys/class/block/loop1 ]; then
+    [ ! -d /sys/module/loop ] || exit 1
+    insmod "$boot_init_modules/loop.ko" max_loop=2 || exit 1
+fi
+for boot_init_name in loop0 loop1; do
+    boot_init_device="/dev/$boot_init_name"
+    boot_init_block="/sys/class/block/$boot_init_name"
+    boot_init_error="Loop 设备节点冲突：$boot_init_device"
+    IFS=: read -r boot_init_major boot_init_minor < "$boot_init_block/dev" || exit 1
+    [ ! -L "$boot_init_device" ] || exit 1
+    if [ ! -b "$boot_init_device" ]; then
+        [ ! -e "$boot_init_device" ] || exit 1
+        mknod "$boot_init_device" b "$boot_init_major" "$boot_init_minor" || exit 1
+    fi
+    boot_init_id=$(stat -L -c '%t:%T' "$boot_init_device") || exit 1
+    [ "$boot_init_id" = "$(printf '%x:%x' "$boot_init_major" "$boot_init_minor")" ] || exit 1
+    boot_init_error="Loop 已被占用或状态不可读：$boot_init_device"
+    IFS= read -r boot_init_loop_size < "$boot_init_block/size" || exit 1
+    [ "$boot_init_loop_size" = 0 ] && [ ! -e "$boot_init_block/loop/backing_file" ] || exit 1
+    case "$boot_init_name" in
+        loop0) boot_init_loop_mm="$boot_init_major:$boot_init_minor" ;;
+        loop1) boot_init_overlay_mm="$boot_init_major:$boot_init_minor" ;;
+    esac
+done
+boot_init_error='无法绑定 loop0 RO'
+/usr/sbin/losetup --read-only /dev/loop0 "$boot_init_image" || exit 1
+boot_init_error='无法绑定 loop1 RW'
+/usr/sbin/losetup /dev/loop1 "$boot_init_overlay_file" || exit 1
+for boot_init_name in loop0 loop1; do
+    boot_init_block="/sys/class/block/$boot_init_name"
+    boot_init_error="Loop 后端或读写属性不符：$boot_init_name"
+    IFS= read -r boot_init_backing < "$boot_init_block/loop/backing_file" || exit 1
+    IFS= read -r boot_init_loop_ro < "$boot_init_block/ro" || exit 1
+    IFS= read -r boot_init_loop_size < "$boot_init_block/size" || exit 1
+    [ "$boot_init_loop_size" -gt 0 ] || exit 1
+    case "$boot_init_name" in
+        loop0) [ "$boot_init_backing" = "$boot_init_image" ] && [ "$boot_init_loop_ro" = 1 ] || exit 1 ;;
+        loop1) [ "$boot_init_backing" = "$boot_init_overlay_file" ] && [ "$boot_init_loop_ro" = 0 ] || exit 1 ;;
+    esac
+    printf '[boot-init] %s：后端=%s；RO=%s\n' "$boot_init_name" "$boot_init_backing" "$boot_init_loop_ro"
+done
+
+boot_init_stage='挂载并组装根文件系统'
+printf '\n[boot-init 04/08] 挂载双 Loop 并组装 OverlayFS\n'
+boot_init_error='无法探测 overlay.img 文件系统类型'
+boot_init_data_type=$(/usr/sbin/blkid -p -s TYPE -o value "$boot_init_overlay_dev") || exit 1
+boot_init_error="overlay.img 类型不支持：$boot_init_data_type"
+case "$boot_init_data_type" in ext2|ext3|ext4|xfs|btrfs|f2fs) ;; *) exit 1 ;; esac
+boot_init_error="无法加载文件系统驱动：$boot_init_data_type"
+if ! awk -v fs="$boot_init_data_type" '$NF==fs {ok=1} END {exit !ok}' /proc/filesystems; then
+    case "$boot_init_data_type" in
+        ext2|ext3) modprobe -v "$boot_init_data_type" || modprobe -v ext4 || exit 1 ;;
+        *) modprobe -v "$boot_init_data_type" || exit 1 ;;
+    esac
+fi
+awk -v fs="$boot_init_data_type" '$NF==fs {ok=1} END {exit !ok}' /proc/filesystems || exit 1
+boot_init_error='无法只读挂载 SquashFS'
+mount -t squashfs -o ro /dev/loop0 "$boot_init_rom" || exit 1
+boot_init_error='正常镜像缺少原版 mount_root'
+[ ! -L "$boot_init_rom/sbin/mount_root" ] &&
+    [ -f "$boot_init_rom/sbin/mount_root" ] &&
+    [ -s "$boot_init_rom/sbin/mount_root" ] &&
+    [ -x "$boot_init_rom/sbin/mount_root" ] || exit 1
+awk 'NR==1 {exit (substr($0,1,4)!="\177ELF")}' \
+    "$boot_init_rom/sbin/mount_root" || exit 1
+boot_init_error='正常镜像缺少可调用的原版关机脚本'
+boot_init_original="$boot_init_rom/etc/init.d/umount"
+[ ! -L "$boot_init_original" ] && [ -f "$boot_init_original" ] &&
+    [ -r "$boot_init_original" ] && [ -s "$boot_init_original" ] &&
+    [ -x "$boot_init_original" ] && [ -r "$boot_init_rom/etc/rc.common" ] || exit 1
+IFS= read -r boot_init_shebang < "$boot_init_original" || exit 1
+[ "$boot_init_shebang" = '#!/bin/sh /etc/rc.common' ] || exit 1
+/bin/sh -n "$boot_init_original" || exit 1
+boot_init_error="无法挂载 overlay.img：类型=$boot_init_data_type"
+boot_init_mount_opts=rw,noatime
+# Btrfs 明确挂载顶层，避免默认子卷改变目录契约；当前内核尚不具备 Btrfs。
+[ "$boot_init_data_type" != btrfs ] || boot_init_mount_opts="$boot_init_mount_opts,subvolid=5"
+mount -t "$boot_init_data_type" -o "$boot_init_mount_opts" \
+    "$boot_init_overlay_dev" "$boot_init_data" || exit 1
+boot_init_error='可写层路径被符号链接占用'
+for boot_init_path in "$boot_init_data/p1-root" "$boot_init_data$boot_init_upper_rel" \
+    "$boot_init_data$boot_init_work_rel"; do
+    [ ! -L "$boot_init_path" ] || exit 1
+done
+boot_init_upper="$boot_init_data$boot_init_upper_rel"
+boot_init_work="$boot_init_data$boot_init_work_rel"
+boot_init_error='无法准备或挂载 OverlayFS；已有 upper 不清空'
+mkdir -p "$boot_init_upper" "$boot_init_work" || exit 1
+mount -t overlay -o "lowerdir=$boot_init_rom,upperdir=$boot_init_upper,workdir=$boot_init_work" \
+    overlay "$boot_init_root" || exit 1
+boot_init_data_mm=$(awk -v p="$boot_init_data" '$5==p {print $3; exit}' /proc/self/mountinfo)
+boot_init_root_mm=$(awk -v p="$boot_init_root" '$5==p {print $3; exit}' /proc/self/mountinfo)
+boot_init_error='无法取得合并根或可写层挂载身份'
+[ -n "$boot_init_data_mm" ] && [ -n "$boot_init_root_mm" ] || exit 1
+# Btrfs 的 mountinfo dev_t 可以与底层块设备不同，分别记录。
+if [ "$boot_init_data_type" != btrfs ]; then
+    [ "$boot_init_data_mm" = "$boot_init_overlay_mm" ] || exit 1
+fi
+
+boot_init_stage='安装 OpenWrt 生命周期包装'
+printf '\n[boot-init 05/08] 核对并安装 %s 模式启动包装\n' "$boot_init_mode"
+boot_init_expected="$boot_init_tmp/mount_root.expected"
+boot_init_error='无法生成 mount_root 包装'
+{
+    printf '#!/bin/sh\n# pogowrt mount_root wrapper single-fat-loop v0.1\n'
+    printf "boot_root_boot_mm='%s'\n" "$boot_init_boot_mm"
+    printf "boot_root_loop_mm='%s'\n" "$boot_init_loop_mm"
+    printf "boot_root_data_mm='%s'\n" "$boot_init_data_mm"
+    printf "boot_root_root_mm='%s'\n" "$boot_init_root_mm"
+    printf "boot_root_overlay_mm='%s'\n" "$boot_init_overlay_mm"
+    printf "boot_root_type='%s'\n" "$boot_init_data_type"
+    cat <<'BOOT_ROOT_WRAPPER'
+case "${1-start}" in
+    start|done)
+        if [ "${1-start}" = start ]; then
+            if [ "$#" -gt 2 ] || [ -n "${2-}" ]; then
+                printf '[pogowrt] mount_root start：不接受额外参数或非空挂载选项。\n' >&2
+                exit 2
+            fi
+        elif [ "$#" -ne 1 ]; then
+            printf '[pogowrt] mount_root done：不接受额外参数。\n' >&2
+            exit 2
+        fi
+        # sysfs 路径、读写属性与原始 loop dev_t 必须仍一致。
+        for boot_root_name in loop0 loop1; do
+            case "$boot_root_name" in
+                loop0) boot_root_expected=/boot/openwrt/pogowrt.squashfs; boot_root_ro=1; boot_root_mm=$boot_root_loop_mm ;;
+                loop1) boot_root_expected=/boot/openwrt/overlay.img; boot_root_ro=0; boot_root_mm=$boot_root_overlay_mm ;;
+            esac
+            boot_root_sys="/sys/class/block/$boot_root_name"
+            if ! IFS= read -r boot_root_backing < "$boot_root_sys/loop/backing_file" ||
+                ! IFS= read -r boot_root_actual_ro < "$boot_root_sys/ro" ||
+                ! IFS= read -r boot_root_actual_mm < "$boot_root_sys/dev" ||
+                [ "$boot_root_backing" != "$boot_root_expected" ] ||
+                [ "$boot_root_actual_ro" != "$boot_root_ro" ] || [ "$boot_root_actual_mm" != "$boot_root_mm" ]; then
+                printf '[pogowrt] Loop 身份异常：%s\n' "$boot_root_name" >&2
+                exit 1
+            fi
+        done
+        if awk -v boot="$boot_root_boot_mm" -v loop="$boot_root_loop_mm" \
+            -v data="$boot_root_data_mm" -v type="$boot_root_type" -v root="$boot_root_root_mm" '
+            function rw(a,b) {return a ~ /(^|,)rw(,|$)/ && b ~ /(^|,)rw(,|$)/}
+            function ro(a,b) {return a ~ /(^|,)ro(,|$)/ && b ~ /(^|,)ro(,|$)/}
+            {
+                for (i=7;i<=NF;i++) if ($i=="-") break
+                fs=$(i+1); src=$(i+2); sb=$(i+3)
+                if ($5=="/") {nr++; r=($4=="/" && $3==root && fs=="overlay" && rw($6,sb))}
+                if ($5=="/boot") {nb++; b=($4=="/" && $3==boot && fs=="vfat" && rw($6,sb))}
+                if ($5=="/rom") {nl++; l=($4=="/" && $3==loop && fs=="squashfs" && src=="/dev/loop0" && ro($6,sb))}
+                if ($5=="/overlay") {nd++; d=($4=="/" && $3==data && fs==type && src=="/dev/loop1" && rw($6,sb))}
+            }
+            END {exit !(nr==1 && nb==1 && nl==1 && nd==1 && r && b && l && d)}
+        ' /proc/self/mountinfo; then
+            printf '[pogowrt] mount_root %s：根目录已经组装，核对通过。\n' "${1-start}"
+            exit 0
+        fi
+        printf '[pogowrt] 根目录挂载状态异常，mount_root 拒绝继续。\n' >&2
+        exit 1
+        ;;
+    stop)
+        [ "$#" -eq 1 ] || exit 2
+        exec /rom/sbin/mount_root "$@"
+        ;;
+    ram)
+        printf '[pogowrt] 根目录已由早期 init 组装，拒绝再次执行 ram。\n' >&2
+        exit 2
+        ;;
+    *)
+        printf '[pogowrt] 不支持的 mount_root 调用：%s\n' "${1-}" >&2
+        exit 2
+        ;;
+esac
+BOOT_ROOT_WRAPPER
+} > "$boot_init_expected" || exit 1
+boot_init_wrappers=mount_root
+boot_init_error='关机入口或其父目录不符合约定'
+[ ! -L "$boot_init_root/etc" ] && [ ! -L "$boot_init_root/etc/init.d" ] || exit 1
+[ "$(readlink "$boot_init_root/etc/rc.d/K90umount")" = ../init.d/umount ] || exit 1
+boot_init_wrappers='mount_root umount'
+{
+    printf '#!/bin/sh\n# pogowrt umount wrapper single-fat-loop v0.1\n'
+    printf "boot_stop_root_mm='%s'\n" "$boot_init_root_mm"
+    printf "boot_stop_boot_mm='%s'\n" "$boot_init_boot_mm"
+    printf "boot_stop_loop_mm='%s'\n" "$boot_init_loop_mm"
+    printf "boot_stop_data_mm='%s'\n" "$boot_init_data_mm"
+    printf "boot_stop_overlay_mm='%s'\n" "$boot_init_overlay_mm"
+    printf "boot_stop_type='%s'\n" "$boot_init_data_type"
+    printf "boot_stop_dev='%s'\n" "$boot_init_overlay_dev"
+    cat <<'BOOT_STOP_WRAPPER'
+case "${1-}:$#" in shutdown:1) ;; *) exec /rom/etc/init.d/umount "$@" ;; esac
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+export PATH LC_ALL
+if [ ! -c /dev/console ]; then
+    printf '[pogowrt] 关机增强失败：控制台不可用；继续原版卸载。\n' >&2
+    /rom/etc/init.d/umount shutdown
+    exit 1
+fi
+exec > /dev/console 2>&1
+boot_stop_failed=0
+for boot_stop_name in loop0 loop1; do
+    case "$boot_stop_name" in
+        loop0) boot_stop_expected=/boot/openwrt/pogowrt.squashfs; boot_stop_ro=1; boot_stop_mm=$boot_stop_loop_mm ;;
+        loop1) boot_stop_expected=/boot/openwrt/overlay.img; boot_stop_ro=0; boot_stop_mm=$boot_stop_overlay_mm ;;
+    esac
+    boot_stop_sys="/sys/class/block/$boot_stop_name"
+    if ! IFS= read -r boot_stop_backing < "$boot_stop_sys/loop/backing_file" ||
+        ! IFS= read -r boot_stop_actual_ro < "$boot_stop_sys/ro" ||
+        ! IFS= read -r boot_stop_actual_mm < "$boot_stop_sys/dev" ||
+        [ "$boot_stop_backing" != "$boot_stop_expected" ] ||
+        [ "$boot_stop_actual_ro" != "$boot_stop_ro" ] || [ "$boot_stop_actual_mm" != "$boot_stop_mm" ]; then
+        printf '[pogowrt] 关机增强失败：Loop 身份不符：%s\n' "$boot_stop_name"
+        boot_stop_failed=1; break
+    fi
+    printf '[pogowrt] 关机 Loop：%s；后端=%s；RO=%s\n' "$boot_stop_name" "$boot_stop_backing" "$boot_stop_actual_ro"
+done
+for boot_stop_phase in root upper verify; do
+    [ "$boot_stop_failed" -eq 0 ] || break
+    boot_stop_state=$(awk -v root="$boot_stop_root_mm" -v boot="$boot_stop_boot_mm" \
+        -v loop="$boot_stop_loop_mm" -v data="$boot_stop_data_mm" -v type="$boot_stop_type" '
+        {
+            for (i=7;i<=NF;i++) if ($i=="-") break
+            fs=$(i+1); src=$(i+2); sb=$(i+3)
+            if ($5=="/") {
+                nr++; r=($4=="/" && $3==root && fs=="overlay")
+                rs=($6 ~ /(^|,)ro(,|$)/ && sb ~ /(^|,)ro(,|$)/) ? "ro" : "rw"
+            }
+            if ($5=="/boot") {nb++; b=($4=="/" && $3==boot && fs=="vfat"); bs=$6 ":" sb}
+            if ($5=="/rom") {nl++; l=($4=="/" && $3==loop && fs=="squashfs" && src=="/dev/loop0" && $6 ~ /(^|,)ro(,|$)/ && sb ~ /(^|,)ro(,|$)/)}
+            if ($5=="/overlay") {
+                nd++; d=($4=="/" && $3==data && fs==type && src=="/dev/loop1")
+                ds=($6 ~ /(^|,)ro(,|$)/ && sb ~ /(^|,)ro(,|$)/) ? "ro" : "rw"
+            }
+        }
+        END {if (!(nr==1 && nb==1 && nl==1 && nd==1 && r && b && l && d)) exit 1; print rs ":" ds " " bs}
+    ' /proc/self/mountinfo)
+    if [ "$?" -ne 0 ]; then
+        printf '[pogowrt] 关机增强失败：挂载身份不符或无法读取；阶段=%s。\n' "$boot_stop_phase"
+        boot_stop_failed=1; break
+    fi
+    printf '[pogowrt] 关机核对：阶段=%s；合并根:upper FAT=%s。\n' "$boot_stop_phase" "$boot_stop_state"
+    boot_stop_state=${boot_stop_state%% *}
+    if [ "$boot_stop_phase" != root ] && [ "${boot_stop_state%%:*}" != ro ]; then
+        printf '[pogowrt] 合并根未确认只读，停止额外收尾。\n'
+        boot_stop_failed=1; break
+    fi
+    case "$boot_stop_phase" in
+        root)
+            if [ "${boot_stop_state%%:*}" = ro ]; then
+                printf '[pogowrt] 合并根原已只读，保留。\n'; continue
+            fi
+            sync || { printf '[pogowrt] 同步失败，停止额外收尾。\n'; boot_stop_failed=1; break; }
+            mount -t overlay -o remount,ro overlay /
+            ;;
+        upper)
+            if [ "${boot_stop_state#*:}" = ro ]; then
+                printf '[pogowrt] upper 文件系统原已只读，保留。\n'; continue
+            fi
+            mount -t "$boot_stop_type" -o remount,ro "$boot_stop_dev" /overlay
+            ;;
+        verify)
+            if [ "$boot_stop_state" = ro:ro ]; then
+                printf '[pogowrt] 根目录收尾通过：合并根和 upper 文件系统均已只读。\n'
+            else
+                printf '[pogowrt] 关机增强失败：upper 文件系统未确认只读。\n'
+                boot_stop_failed=1
+            fi
+            break
+            ;;
+    esac
+    boot_stop_rc=$?
+    printf '[pogowrt] 转只读命令：阶段=%s；返回码=%s。\n' "$boot_stop_phase" "$boot_stop_rc"
+    if [ "$boot_stop_rc" -ne 0 ]; then boot_stop_failed=1; break; fi
+done
+# L07 前仅观测：不强制 detach、不强制卸载、不宣称 FAT 已只读。
+sync || { printf '[pogowrt] 关机最终同步失败。\n'; boot_stop_failed=1; }
+printf '[pogowrt] L07 待验收：Loop 引用与 FAT 收尾；继续原版卸载。\n'
+printf '[pogowrt] 开始原版通用卸载；增强失败标记=%s。\n' "$boot_stop_failed"
+/rom/etc/init.d/umount shutdown
+boot_stop_native_rc=$?
+if [ -r /proc/self/mountinfo ]; then
+    awk '$5=="/boot" || $5=="/rom" || $5=="/overlay" {print "[pogowrt] 原版卸载后：" $0}' /proc/self/mountinfo
+else
+    printf '[pogowrt] 原版卸载后 mountinfo 不可读取。\n'
+fi
+for boot_stop_name in loop0 loop1; do
+    if IFS= read -r boot_stop_backing < "/sys/class/block/$boot_stop_name/loop/backing_file" 2>/dev/null; then
+        printf '[pogowrt] 原版卸载后 Loop：%s；后端=%s\n' "$boot_stop_name" "$boot_stop_backing"
+    else
+        printf '[pogowrt] 原版卸载后 Loop：%s；后端不可读取或已解除，未判定。\n' "$boot_stop_name"
+    fi
+done
+printf '[pogowrt] 原版通用卸载返回码=%s；增强失败标记=%s。\n' "$boot_stop_native_rc" "$boot_stop_failed"
+[ "$boot_stop_failed" -eq 0 ] || exit 1
+exit "$boot_stop_native_rc"
+BOOT_STOP_WRAPPER
+} > "$boot_init_tmp/umount.expected" || exit 1
+boot_init_error='包装目标父目录不符合约定'
+[ ! -L "$boot_init_root/sbin" ] && [ -d "$boot_init_root/sbin" ] || exit 1
+boot_init_installed=1
+for boot_init_wrapper in $boot_init_wrappers; do
+    boot_init_expected="$boot_init_tmp/$boot_init_wrapper.expected"
+    case "$boot_init_wrapper" in
+        mount_root) boot_init_target="$boot_init_root/sbin/mount_root" ;;
+        umount) boot_init_target="$boot_init_root/etc/init.d/umount" ;;
+    esac
+    boot_init_error="无法检查或安装 $boot_init_wrapper 包装"
+    /bin/sh -n "$boot_init_expected" || { boot_init_installed=0; break; }
+    [ ! -L "$boot_init_target" ] && [ -f "$boot_init_target" ] || { boot_init_installed=0; break; }
+    cmp -s "$boot_init_expected" "$boot_init_target"
+    boot_init_cmp=$?
+    case "$boot_init_cmp" in
+        0) printf '[boot-init] %s 包装内容一致，保留现有文件。\n' "$boot_init_wrapper" ;;
+        1)
+            boot_init_target_tmp="${boot_init_target%/*}/.$boot_init_wrapper.pogowrt-new"
+            if ! { rm -f "$boot_init_target_tmp" && cat "$boot_init_expected" > "$boot_init_target_tmp" &&
+                chown 0:0 "$boot_init_target_tmp" && chmod 0755 "$boot_init_target_tmp" &&
+                mv -f "$boot_init_target_tmp" "$boot_init_target"; }; then boot_init_installed=0; break; fi
+            ;;
+        *) boot_init_installed=0; break ;;
+    esac
+    boot_init_perm=$(stat -c '%a:%u:%g' "$boot_init_target") || { boot_init_installed=0; break; }
+    if [ "$boot_init_perm" != 755:0:0 ]; then
+        chown 0:0 "$boot_init_target" && chmod 0755 "$boot_init_target" || { boot_init_installed=0; break; }
+    fi
+done
+[ "$boot_init_installed" -eq 1 ] || exit 1
+
+boot_init_stage='检查新根和交接条件'
+printf '\n[boot-init 06/08] 检查新根和交接条件\n'
+boot_init_error='新根初始化程序或基础执行环境不可用'
+[ -x "$boot_init_root/sbin/init" ] || exit 1
+/bin/busybox chroot "$boot_init_root" /bin/sh -c 'command -v awk >/dev/null' || exit 1
+/bin/busybox chroot "$boot_init_root" /bin/sh -c 'command -v mount >/dev/null' || exit 1
+/bin/busybox chroot "$boot_init_root" /bin/busybox true || exit 1
+boot_init_error='新根交接目录不可用'
+boot_init_dirs_ok=1
+for boot_init_name in boot rom overlay proc sys dev; do
+    boot_init_path="$boot_init_root/$boot_init_name"
+    if [ -L "$boot_init_path" ] || ! mkdir -p "$boot_init_path"; then
+        boot_init_dirs_ok=0
+        break
+    fi
+done
+[ "$boot_init_dirs_ok" -eq 1 ] || exit 1
+boot_init_error='新根控制台节点不符合约定'
+[ ! -L "$boot_init_root/dev/console" ] || exit 1
+if [ ! -c "$boot_init_root/dev/console" ]; then
+    [ ! -e "$boot_init_root/dev/console" ] && [ ! -L "$boot_init_root/dev/console" ] || exit 1
+    mknod "$boot_init_root/dev/console" c 5 1 || exit 1
+fi
+boot_init_id=$(stat -L -c '%t:%T' "$boot_init_root/dev/console") || exit 1
+[ "$boot_init_id" = 5:1 ] || exit 1
+chmod 0600 "$boot_init_root/dev/console" || exit 1
+boot_init_error='交接前根目录挂载状态不符合约定'
+awk -v boot="$boot_init_boot_mm" -v loop="$boot_init_loop_mm" \
+    -v data="$boot_init_data_mm" -v type="$boot_init_data_type" \
+    -v root="$boot_init_root" -v rom="$boot_init_rom" -v upper="$boot_init_data" -v rootmm="$boot_init_root_mm" '
+    function rw(a,b) {return a ~ /(^|,)rw(,|$)/ && b ~ /(^|,)rw(,|$)/}
+    function ro(a,b) {return a ~ /(^|,)ro(,|$)/ && b ~ /(^|,)ro(,|$)/}
+    {
+        for (i=7;i<=NF;i++) if ($i=="-") break
+        fs=$(i+1); src=$(i+2); sb=$(i+3)
+        if ($5==root) {nr++; r=($4=="/" && $3==rootmm && fs=="overlay" && rw($6,sb))}
+        if ($5=="/boot") {nb++; b=($4=="/" && $3==boot && fs=="vfat" && rw($6,sb))}
+        if ($5==rom) {nl++; l=($4=="/" && $3==loop && fs=="squashfs" && src=="/dev/loop0" && ro($6,sb))}
+        if ($5==upper) {nd++; d=($4=="/" && $3==data && fs==type && src=="/dev/loop1" && rw($6,sb))}
+    }
+    END {exit !(nr==1 && nb==1 && nl==1 && nd==1 && r && b && l && d)}
+' /proc/self/mountinfo || exit 1
+boot_init_error='交接前 Loop 身份或属性发生变化'
+for boot_init_name in loop0 loop1; do
+    boot_init_block="/sys/class/block/$boot_init_name"
+    IFS= read -r boot_init_backing < "$boot_init_block/loop/backing_file" || exit 1
+    IFS= read -r boot_init_loop_ro < "$boot_init_block/ro" || exit 1
+    IFS= read -r boot_init_actual_mm < "$boot_init_block/dev" || exit 1
+    case "$boot_init_name" in
+        loop0) [ "$boot_init_backing" = "$boot_init_image" ] && [ "$boot_init_loop_ro" = 1 ] && [ "$boot_init_actual_mm" = "$boot_init_loop_mm" ] || exit 1 ;;
+        loop1) [ "$boot_init_backing" = "$boot_init_overlay_file" ] && [ "$boot_init_loop_ro" = 0 ] && [ "$boot_init_actual_mm" = "$boot_init_overlay_mm" ] || exit 1 ;;
+    esac
+done
+
+# 提交点：开始移动挂载后，失败只进入维修，不再自动回退。
+boot_init_stage='提交根目录交接'
+printf '\n[boot-init 07/08] 模式=%s；镜像=%s；可写层类型=%s\n' \
+    "$boot_init_mode" "$boot_init_image" "$boot_init_data_type"
+boot_init_error='移动根目录依赖挂载失败'
+mount --move "$BOOT_MNT" "$boot_init_root/boot" || exit 1
+mount --move "$boot_init_rom" "$boot_init_root/rom" || exit 1
+mount --move "$boot_init_data" "$boot_init_root/overlay" || exit 1
+sync || exit 1
+cd / || exit 1
+boot_init_error='连接新根控制台失败'
+exec < "$boot_init_root/dev/console" > "$boot_init_root/dev/console" 2>&1
+boot_init_error='早期虚拟挂载无法正常卸载，保留现场'
+umount /dev || exit 1
+umount /sys || exit 1
+umount /proc || exit 1
+boot_init_stage='switch_root'
+boot_init_error='switch_root 交接失败'
+printf '\n[boot-init 08/08] PID 1 交给正式 OpenWrt；模式=%s\n' "$boot_init_mode"
+unset INITRAMFS PREINIT BOOT_DEV BOOT_MNT
+exec /bin/busybox switch_root -c /dev/console "$boot_init_root" /sbin/init

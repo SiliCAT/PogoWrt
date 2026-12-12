@@ -1,0 +1,205 @@
+name: Assemble rootfs from ImageBuilder
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: 'Rootfs recipe'
+        required: true
+        type: choice
+        default: pogowrt
+        options:
+          - pogowrt
+          - luci
+          - pogowrt-lab
+      layout:
+        description: 'Optional build-time Layout structure'
+        required: true
+        type: choice
+        default: none
+        options:
+          - none
+          - single-fat-loop-exitrd
+      source_run_id:
+        description: 'Source build run ID that uploaded the ImageBuilder'
+        required: true
+        type: string
+      source_run_attempt:
+        description: 'Source build attempt number'
+        required: true
+        default: '1'
+        type: string
+
+  workflow_call:
+    inputs:
+      image:
+        required: true
+        type: string
+      layout:
+        required: false
+        type: string
+        default: none
+      source_run_id:
+        required: true
+        type: string
+      source_run_attempt:
+        required: false
+        type: string
+        default: '1'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  IMAGE: ${{ inputs.image }}
+  LAYOUT: ${{ inputs.layout }}
+  BUILD_LABEL: ${{ inputs.layout == 'none' && inputs.image || format('{0}-{1}', inputs.image, inputs.layout) }}
+  SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+  SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
+
+jobs:
+  assemble:
+    name: PogoPlug V4 ${{ inputs.image }} rootfs (${{ inputs.layout }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out assembly recipes
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: project
+          persist-credentials: false
+
+      - name: Install ImageBuilder host dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils build-essential bzip2 ca-certificates file gawk gettext git \
+            libncurses-dev libssl-dev patch perl python3 rsync unzip wget xz-utils zlib1g-dev zstd
+
+      - name: Download the selected standalone ImageBuilder
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pogov4-imagebuilder-${{ inputs.source_run_id }}-${{ inputs.source_run_attempt }}.tar.zst
+          path: work/downloads
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.source_run_id }}
+
+      - name: Extract ImageBuilder
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          mkdir -p "$GITHUB_WORKSPACE/work/imagebuilder"
+          tar --zstd -xf \
+            "$GITHUB_WORKSPACE/work/downloads/pogov4-imagebuilder-${SOURCE_RUN_ID}-${SOURCE_RUN_ATTEMPT}.tar.zst" \
+            -C "$GITHUB_WORKSPACE/work/imagebuilder" --strip-components=1
+
+      - name: Assemble selected rootfs
+        id: assemble
+        shell: bash
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          umask 022
+          mkdir -p "$GITHUB_WORKSPACE/evidence"
+          python3 "$GITHUB_WORKSPACE/project/scripts/build-rootfs.py" \
+            --project "$GITHUB_WORKSPACE/project" \
+            --workspace "$GITHUB_WORKSPACE" --image "$IMAGE" --layout "$LAYOUT" \
+            2>&1 | tee "$GITHUB_WORKSPACE/evidence/imagebuilder.log"
+
+      - name: Export rootfs image and archive
+        id: export_rootfs
+        if: ${{ !cancelled() && steps.assemble.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          python3 "$GITHUB_WORKSPACE/project/scripts/export-rootfs.py" \
+            --source "$GITHUB_WORKSPACE/work/imagebuilder/build_dir/target-arm_xscale_musl_eabi/linux-kirkwood_generic/root.squashfs" \
+            --output "$GITHUB_WORKSPACE/artifacts/$IMAGE/${IMAGE}-root-aligned.squashfs" \
+            --record "$GITHUB_WORKSPACE/evidence/export-operation.json"
+          cp "$GITHUB_WORKSPACE"/work/imagebuilder/bin/targets/kirkwood/generic/*-rootfs.tar.gz \
+            "$GITHUB_WORKSPACE/artifacts/$IMAGE/${IMAGE}-rootfs.tar.gz"
+
+      - name: Report IB provenance and rootfs images
+        if: ${{ always() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/evidence"
+          python3 "$GITHUB_WORKSPACE/project/scripts/report-repack.py" \
+            --workspace "$GITHUB_WORKSPACE" --image "$IMAGE" \
+            | tee "$GITHUB_WORKSPACE/evidence/repack-report.json"
+
+      - name: Report assembled rootfs and recipe files
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/evidence"
+          extra_args=()
+          if [ "$IMAGE" = luci ]; then extra_args+=(--luci); fi
+          python3 "$GITHUB_WORKSPACE/project/scripts/report-rootfs.py" \
+            --root "$GITHUB_WORKSPACE/work/imagebuilder/build_dir/target-arm_xscale_musl_eabi/root-kirkwood" \
+            --kernel-config "$GITHUB_WORKSPACE/work/imagebuilder/build_dir/target-arm_xscale_musl_eabi/linux-kirkwood_generic/linux-6.12.*/.config" \
+            --recipe "$GITHUB_WORKSPACE/project/images/$IMAGE" \
+            "${extra_args[@]}" | tee "$GITHUB_WORKSPACE/evidence/rootfs-report.json"
+
+      - name: Package assembly evidence
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          mkdir -p "$GITHUB_WORKSPACE/evidence" "$GITHUB_WORKSPACE/delivery"
+          tar -C "$GITHUB_WORKSPACE" -czf \
+            "$GITHUB_WORKSPACE/delivery/pogov4-${BUILD_LABEL}-evidence-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz" evidence
+
+      - name: Upload rootfs image and archive
+        id: rootfs
+        if: ${{ !cancelled() && steps.export_rootfs.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pogov4-${{ env.BUILD_LABEL }}-rootfs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/
+          compression-level: 0
+
+      - name: Upload assembly evidence
+        id: evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: delivery/pogov4-${{ env.BUILD_LABEL }}-evidence-${{ github.run_id }}-${{ github.run_attempt }}.tar.gz
+          archive: false
+
+      - name: Write download information
+        if: ${{ always() }}
+        shell: bash
+        env:
+          ROOTFS_URL: ${{ steps.rootfs.outputs.artifact-url }}
+          ROOTFS_ID: ${{ steps.rootfs.outputs.artifact-id }}
+          ROOTFS_DIGEST: ${{ steps.rootfs.outputs.artifact-digest }}
+          EVIDENCE_URL: ${{ steps.evidence.outputs.artifact-url }}
+          EVIDENCE_ID: ${{ steps.evidence.outputs.artifact-id }}
+          EVIDENCE_DIGEST: ${{ steps.evidence.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          {
+            printf 'IB 来源：%s，运行 %s，尝试 %s。\n\n' \
+              "$GITHUB_REPOSITORY" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"
+            printf 'RootFS 配方：%s；Layout 增量：%s。\n\n' "$IMAGE" "$LAYOUT"
+            printf '|交付物|下载入口|Artifact ID|Artifact SHA-256|\n'
+            printf '|---|---|---|---|\n'
+            printf '|%s rootfs|%s|%s|%s|\n' \
+              "$IMAGE" \
+              "${ROOTFS_URL:-未取得，参见上传步骤记录}" "${ROOTFS_ID:-未取得}" "${ROOTFS_DIGEST:-未取得}"
+            printf '|组装证据|%s|%s|%s|\n' \
+              "${EVIDENCE_URL:-未取得，参见上传步骤记录}" "${EVIDENCE_ID:-未取得}" "${EVIDENCE_DIGEST:-未取得}"
+            printf '\n检查仅记录要求值、观察值及信息缺失原因，不据此提供实机验收结论。\n'
+          } >> "$GITHUB_STEP_SUMMARY"
