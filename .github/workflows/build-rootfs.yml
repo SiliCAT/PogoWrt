@@ -12,14 +12,6 @@ on:
           - pogowrt
           - luci
           - pogowrt-lab
-      layout:
-        description: 'Optional build-time Layout structure'
-        required: true
-        type: choice
-        default: none
-        options:
-          - none
-          - single-fat-loop-exitrd
       source_run_id:
         description: 'Source build run ID that uploaded the ImageBuilder'
         required: true
@@ -35,10 +27,6 @@ on:
       image:
         required: true
         type: string
-      layout:
-        required: false
-        type: string
-        default: none
       source_run_id:
         required: true
         type: string
@@ -53,14 +41,12 @@ permissions:
 
 env:
   IMAGE: ${{ inputs.image }}
-  LAYOUT: ${{ inputs.layout }}
-  BUILD_LABEL: ${{ inputs.layout == 'none' && inputs.image || format('{0}-{1}', inputs.image, inputs.layout) }}
   SOURCE_RUN_ID: ${{ inputs.source_run_id }}
   SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
 
 jobs:
   assemble:
-    name: PogoPlug V4 ${{ inputs.image }} rootfs (${{ inputs.layout }})
+    name: PogoPlug V4 ${{ inputs.image }} rootfs
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -108,7 +94,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/evidence"
           python3 "$GITHUB_WORKSPACE/project/scripts/build-rootfs.py" \
             --project "$GITHUB_WORKSPACE/project" \
-            --workspace "$GITHUB_WORKSPACE" --image "$IMAGE" --layout "$LAYOUT" \
+            --workspace "$GITHUB_WORKSPACE" --image "$IMAGE" \
             2>&1 | tee "$GITHUB_WORKSPACE/evidence/imagebuilder.log"
 
       - name: Export rootfs image and archive
@@ -159,14 +145,14 @@ jobs:
           umask 022
           mkdir -p "$GITHUB_WORKSPACE/evidence" "$GITHUB_WORKSPACE/delivery"
           tar -C "$GITHUB_WORKSPACE" -czf \
-            "$GITHUB_WORKSPACE/delivery/pogov4-${BUILD_LABEL}-evidence-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz" evidence
+            "$GITHUB_WORKSPACE/delivery/pogov4-${IMAGE}-evidence-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz" evidence
 
       - name: Upload rootfs image and archive
         id: rootfs
         if: ${{ !cancelled() && steps.export_rootfs.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: pogov4-${{ env.BUILD_LABEL }}-rootfs-${{ github.run_id }}-${{ github.run_attempt }}
+          name: pogov4-${{ env.IMAGE }}-rootfs-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/
           compression-level: 0
 
@@ -175,7 +161,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          path: delivery/pogov4-${{ env.BUILD_LABEL }}-evidence-${{ github.run_id }}-${{ github.run_attempt }}.tar.gz
+          path: delivery/pogov4-${{ env.IMAGE }}-evidence-${{ github.run_id }}-${{ github.run_attempt }}.tar.gz
           archive: false
 
       - name: Write download information
@@ -193,7 +179,7 @@ jobs:
           {
             printf 'IB 来源：%s，运行 %s，尝试 %s。\n\n' \
               "$GITHUB_REPOSITORY" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"
-            printf 'RootFS 配方：%s；Layout 增量：%s。\n\n' "$IMAGE" "$LAYOUT"
+            printf 'RootFS 配方：%s。\n\n' "$IMAGE"
             printf '|交付物|下载入口|Artifact ID|Artifact SHA-256|\n'
             printf '|---|---|---|---|\n'
             printf '|%s rootfs|%s|%s|%s|\n' \

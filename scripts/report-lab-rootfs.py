@@ -2,14 +2,45 @@
 """Observe actual ordinary PogoWrt and DHCP lab RootFS trees, without admission policy."""
 
 import argparse
+import os
 from pathlib import Path
-import runpy
+import stat
 
 from reporting import Report, digest
 
 
-# Reuse the existing read-only packed-tree inventory, not its Layout-specific policy.
-inventory = runpy.run_path(str(Path(__file__).with_name("report-layout-rootfs.py")))["inventory"]
+# Shared read-only inventory retained from the imported comparison tool.
+def inventory(root):
+    entries, groups, unavailable = {}, {}, {}
+    def walk(path, name):
+        try:
+            st = path.lstat()
+            mode = st.st_mode
+            row = {
+                "type": stat.filemode(mode)[0], "mode": f"{stat.S_IMODE(mode):04o}",
+                "uid": st.st_uid, "gid": st.st_gid, "mtime_ns": st.st_mtime_ns,
+                "xattrs": {x: os.getxattr(path, x, follow_symlinks=False).hex()
+                           for x in sorted(os.listxattr(path, follow_symlinks=False))},
+            }
+            if stat.S_ISREG(mode):
+                row.update(bytes=st.st_size, sha256=digest(path))
+            elif stat.S_ISLNK(mode):
+                row["target"] = os.readlink(path)
+            elif stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+                row["device"] = [os.major(st.st_rdev), os.minor(st.st_rdev)]
+            entries[name] = row
+            if stat.S_ISDIR(mode):
+                children = sorted(path.iterdir())
+                row["children"] = [p.name for p in children]
+                for child in children:
+                    walk(child, name.rstrip("/") + "/" + child.name)
+            elif st.st_nlink > 1:
+                groups.setdefault((st.st_dev, st.st_ino), []).append(name)
+        except (OSError, ValueError) as exc:
+            unavailable[name] = f"{type(exc).__name__}: {exc}"
+    walk(root, "/")
+    return entries, sorted(sorted(v) for v in groups.values() if len(v) > 1), unavailable
+
 
 
 def main():
@@ -55,8 +86,6 @@ def main():
             report.add(f"{label} {service} startup links", [],
                        sorted(p for p in tree if p.startswith("/etc/rc.d/S")
                               and p.rsplit("/", 1)[-1][3:] == service))
-        for name in ("/.exitrd", "/boot"):
-            report.add(f"{label} Layout anchor: {name}", "No Layout increment", tree.get(name))
     report.emit()
 
 

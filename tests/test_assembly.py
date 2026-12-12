@@ -92,67 +92,51 @@ image:
         context = json.loads((self.workspace / "evidence/assembly-inputs.json").read_text())
         self.assertEqual(context["packages"], ["flock", "kmod-fs-nfs-v4", "luci"])
 
-    def test_layout_increment_is_independent_of_recipe_and_default(self):
+    def test_all_recipes_use_only_their_selected_files_and_packages(self):
         for image in ("pogowrt", "luci", "pogowrt-lab"):
             shutil.copytree(PROJECT / "images" / image,
                             self.project / "images" / image, dirs_exist_ok=True)
-            for layout in ("none", "single-fat-loop-exitrd"):
-                with self.subTest(image=image, layout=layout):
-                    root = self.workspace / f"{image}-{layout}"
-                    builder = root / "work/imagebuilder"
-                    builder.mkdir(parents=True)
-                    (builder / "Makefile").write_text("image:\n\t@touch invoked\n")
-                    args = ["--project", self.project, "--workspace", root, "--image", image]
-                    if layout != "none":
-                        args.extend(["--layout", layout])
-                    result = self.script("build-rootfs.py", *args)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    overlay = root / "work" / f"{image}-files"
-                    context = json.loads((root / "evidence/assembly-inputs.json").read_text())
-                    self.assertEqual(context["layout"], layout)
-                    self.assertEqual(context["packages"], image_packages(self.project, image))
-                    self.assertEqual(context["layout_directories"],
-                                     [] if layout == "none" else ["/.exitrd"])
-                    for name in (".exitrd", "boot"):
-                        target = overlay / name
-                        self.assertFalse((self.project / "images" / image / "files" / name).exists())
-                        if layout == "none" or name == "boot":
-                            self.assertFalse(target.exists())
-                        else:
-                            self.assertTrue(target.is_dir())
-                            self.assertFalse(target.is_symlink())
-                            self.assertEqual(target.stat().st_mode & 0o777, 0o755)
-                            self.assertEqual(list(target.iterdir()), [])
-                    self.assertTrue((builder / "invoked").exists())
-
-    def test_layout_uses_native_make_without_extension(self):
-        self.write("project/images/luci/files/.gitkeep", "")
-        for layout in ("none", "single-fat-loop-exitrd"):
-            with self.subTest(layout=layout):
-                root = self.workspace / layout
+            with self.subTest(image=image):
+                root = self.workspace / image
                 builder = root / "work/imagebuilder"
                 builder.mkdir(parents=True)
-                makefile = builder / "Makefile"
-                makefile.write_text("image:\n\t@test ! -e .pogowrt-layout.mk\n\t@touch invoked\n")
-                before = makefile.read_bytes()
+                (builder / "Makefile").write_text("image:\n\t@touch invoked\n")
                 result = self.script("build-rootfs.py", "--project", self.project,
-                                     "--workspace", root, "--image", "luci",
-                                     "--layout", layout)
+                                     "--workspace", root, "--image", image)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                overlay = root / "work" / f"{image}-files"
+                context = json.loads((root / "evidence/assembly-inputs.json").read_text())
+                self.assertEqual(context["image"], image)
+                self.assertEqual(context["packages"], image_packages(self.project, image))
+                self.assertNotIn("layout", context)
+                self.assertNotIn("layout_directories", context)
+                source = self.project / "images" / image / "files"
+                expected = {p.relative_to(source) for p in source.rglob("*")
+                            if p.name != ".gitkeep"}
+                actual = {p.relative_to(overlay) for p in overlay.rglob("*")}
+                self.assertEqual(actual, expected)
                 self.assertTrue((builder / "invoked").exists())
-                self.assertEqual(makefile.read_bytes(), before)
-                self.assertFalse((builder / ".pogowrt-layout.mk").exists())
 
-    def test_layout_increment_does_not_replace_recipe_path(self):
-        self.write("project/images/luci/files/.exitrd", "recipe-owned file")
+    def test_assembly_uses_native_make_without_extension(self):
+        self.write("project/images/luci/files/.gitkeep", "")
+        builder = self.workspace / "work/imagebuilder"
+        makefile = self.write("work/imagebuilder/Makefile", "image:\n\t@touch invoked\n")
+        before = makefile.read_bytes()
+        result = self.script("build-rootfs.py", "--project", self.project,
+                             "--workspace", self.workspace, "--image", "luci")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((builder / "invoked").exists())
+        self.assertEqual(makefile.read_bytes(), before)
+        self.assertEqual({p.name for p in builder.iterdir()}, {"Makefile", "invoked", "repositories"})
+
+    def test_assembly_preserves_recipe_owned_path(self):
+        self.write("project/images/luci/files/.local-state", "recipe-owned file")
         self.write("work/imagebuilder/Makefile", "image:\n\t@touch invoked\n")
         result = self.script("build-rootfs.py", "--project", self.project,
-                             "--workspace", self.workspace, "--image", "luci",
-                             "--layout", "single-fat-loop-exitrd")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("FileExistsError", result.stderr)
-        self.assertEqual((self.workspace / "work/luci-files/.exitrd").read_text(), "recipe-owned file")
-        self.assertFalse((self.workspace / "work/imagebuilder/invoked").exists())
+                             "--workspace", self.workspace, "--image", "luci")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.workspace / "work/luci-files/.local-state").read_text(), "recipe-owned file")
+        self.assertTrue((self.workspace / "work/imagebuilder/invoked").exists())
 
     def test_assembly_failure_retains_inputs_and_exposes_make_error(self):
         self.write("project/images/luci/files/.gitkeep", "")

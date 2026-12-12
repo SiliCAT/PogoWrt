@@ -1,8 +1,12 @@
-# pogowrt-root
+# PogoWrt
 
-为 PogoPlug V4 编译基础镜像和自包含 ImageBuilder，再使用指定的 ImageBuilder 组装 `pogowrt` 或 `luci` 配方，导出 SquashFS 和根目录 tar.gz 归档。
+为 PogoPlug V4 编译基础镜像和自包含 ImageBuilder，再使用指定的 ImageBuilder 组装 `pogowrt`、`pogowrt-lab` 或 `luci` 配方，导出 SquashFS 和根目录 tar.gz 归档。
 
-提交 `370146e` 的 [Actions 运行 39735742145](https://github.com/SiliCAT/pogowrt-root/actions/runs/39735742145) 已取得完整编译和两份基础镜像导出的记录。后续提交增加了 IB 导出；已有基础包共用清单、LuCI 预编译选择和 IB 组装工作流。本次增加 PogoWrt 配方、服务禁用清单及 tar.gz 导出。这些新增流程尚待实际构建记录，没有实机启动记录。
+## 独立工程基线
+
+2026-12-12 从 [SiliCAT/pogowrt-root 冻结源码](https://github.com/SiliCAT/pogowrt-root/tree/2cabc80fbe533787d360803d0e6dbbe847bd5dc8) 按白名单提取 49 个文件（[Import a961a6b](https://github.com/SiliCAT/PogoWrt/commit/a961a6bb844a69d2ced5941ad6316d21cbd5bd53)）；全部 Git blob SHA 与模式一致。随后仅解除 ExitRD 专项组装、报告和测试耦合。原仓库、历史分支、实验工作流与证据原地保留，不因迁移而删除或改名。
+
+本仓库负责 Kernel、ImageBuilder、RootFS、通用 Layout 及实例配方；原生启动入口、内核配置、固定上游版本、软件包选择和实际配方文件不变。历史 [Run 39735742145](https://github.com/SiliCAT/pogowrt-root/actions/runs/39735742145) 及 [实验机配方 L01–L07](images/pogowrt-lab/README.md) 为来源证据，不代表新仓库构建或实机验收。新仓库先执行自己的源码构建，再使用其 IB Run ID/attempt 组装三种配方；不直接传入老仓库 Run ID。老仓库继续保留用于磨合和复现，后续清理另议。
 
 ## 仓库结构和两个阶段
 
@@ -19,11 +23,13 @@ images/pogowrt/              静态 IPv4、hostname、DHCP 和防火墙配置
   packages.list              额外软件包，目前为空
   disabled-services.list     dnsmasq、odhcpd 不开机启动
   files/                     配置文件和 hostname 首次启动脚本
+images/pogowrt-lab/          实验机配方：LAN DHCP Client（见配方文档）
 images/luci/                 独立的 LuCI 配方
   packages.list              额外安装 luci
   disabled-services.list     为空，沿用包默认启动设置
   files/                     此配方的注入文件
 files/sbin/sd-init           源码构建使用的早期启动入口
+layouts/                    persistent-lvm 与 single-fat-loop 通用布局
 scripts/                    配置合成、IB 调用、镜像导出及观察报告
 tests/                      使用临时数据验证辅助工具
 ```
@@ -148,7 +154,7 @@ IB 由官方构建流程在 `bin/targets/kirkwood/generic/` 中生成。工作�
 
 | 输入 | 含义 |
 |---|---|
-| `image` | 配方，`pogowrt`（默认）或 `luci` |
+| `image` | 配方，`pogowrt`（默认）、`pogowrt-lab` 或 `luci` |
 | `source_run_id` | 已上传所需 IB 的源码构建运行编号 |
 | `source_run_attempt` | 该次构建的尝试次数，默认为 `1` |
 
@@ -160,9 +166,11 @@ IB 由官方构建流程在 `bin/targets/kirkwood/generic/` 中生成。工作�
 
 这些操作不添加远程包源、不关闭签名校验，也不屏蔽错误输出。配置文件复制、make 和签名操作保留自身执行结果。`assembly-inputs.json` 记录 OpenSSL 配置源与实际传入路径；观察报告保存 repositories 内容及宿主配置副本和摘要，仍只记录观察，不根据检查项控制流程。
 
-`images/<配方名>/disabled-services.list` 每行列一个服务名，传给官方 IB 的 `DISABLED_SERVICES` 参数。IB 取消相应的自动启动链接，保留软件包及配置，不通过首次启动脚本停用服务。`pogowrt` 列出 `dnsmasq`、`odhcpd`，`luci` 清单为空。两种配方不自动继承彼此的文件和服务设置。
+`images/<配方名>/disabled-services.list` 每行列一个服务名，传给官方 IB 的 `DISABLED_SERVICES` 参数。IB 取消相应的自动启动链接，保留软件包及配置，不通过首次启动脚本停用服务。`pogowrt`、`pogowrt-lab` 均列出 `dnsmasq`、`odhcpd`，`luci` 清单为空。三种配方不自动继承彼此的文件和服务设置。
 
 `pogowrt` 使用静态 IPv4 `172.16.16.1/24`，保留 `br-lan`/`eth0`，不配置默认网关和 DNS；关闭 LAN 的 IPv6，不整机禁用 IPv6。hostname 由 `99-pogowrt-hostname` 在首次启动时设为 `PogoWrt`。配置细节见 [PogoWrt 配方](images/pogowrt/README.md)。它不追加 LuCI，可使用包含所需基础包的既有 IB。
+
+`pogowrt-lab` 为 DHCP Client 实验机配方，相比 `pogowrt` 仅修改 LAN 网络配置，不改变软件包和禁用服务设置；详见 [实验机配方](images/pogowrt-lab/README.md)。
 
 `images/luci/packages.list` 当前选择 `luci` 集合包，由它带入界面、主题、uhttpd、RPC 支持等依赖。仅在此列表新增一个包，不会让旧 IB 自动拥有该包；需要额外预编译时，同步调整 `configs/ib-extra.config` 并重新生成 IB。
 

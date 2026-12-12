@@ -2,12 +2,6 @@
 
 IMAGE_NAMES = ("pogowrt", "luci", "pogowrt-lab")
 
-# Host-side static structure, independent of software recipes.
-LAYOUT_ROOTFS_DIRS = {
-    "none": (),
-    "single-fat-loop-exitrd": (".exitrd",),
-}
-
 
 def package_list(path):
     """Read one package name per line, with comments and blank lines allowed."""

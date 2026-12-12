@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from build_inputs import IMAGE_NAMES, LAYOUT_ROOTFS_DIRS, image_packages, package_list
+from build_inputs import IMAGE_NAMES, image_packages, package_list
 
 
 def main():
@@ -16,7 +16,6 @@ def main():
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--image", choices=IMAGE_NAMES, required=True)
-    parser.add_argument("--layout", choices=LAYOUT_ROOTFS_DIRS, default="none")
     parser.add_argument("--openssl-config", type=Path,
                         help="Override configs/imagebuilder/openssl.cnf with a LibreSSL-compatible signing configuration")
     args = parser.parse_args()
@@ -32,12 +31,6 @@ def main():
     overlay = workspace / "work" / f"{args.image}-files"
     shutil.copytree(recipe / "files", overlay,
                     symlinks=True, ignore=shutil.ignore_patterns(".gitkeep"))
-    # Newly staged FILES tree; never overwrite a recipe-owned path.
-    directories = LAYOUT_ROOTFS_DIRS[args.layout]
-    for name in directories:
-        directory = overlay / name
-        directory.mkdir(mode=0o755)
-        directory.chmod(0o755)
     packages = image_packages(project, args.image)
     disabled_services = package_list(recipe / "disabled-services.list")
     command = [
@@ -50,8 +43,7 @@ def main():
     evidence = workspace / "evidence"
     evidence.mkdir(parents=True, exist_ok=True)
     (evidence / "assembly-inputs.json").write_text(json.dumps({
-        "image": args.image, "layout": args.layout,
-        "layout_directories": ["/" + name for name in directories],
+        "image": args.image,
         "profile": "cloudengines_pogoplugv4", "packages": packages,
         "disabled_services": disabled_services,
         "openssl_conf": str(openssl_config),
