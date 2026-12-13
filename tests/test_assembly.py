@@ -35,11 +35,11 @@ class AssemblyTest(unittest.TestCase):
         path.write_bytes(content.encode() if isinstance(content, str) else content)
         return path
 
-    def script(self, name, *arguments):
+    def script(self, name, *arguments, extra_env=None):
         return subprocess.run(
             [sys.executable, str(PROJECT / "scripts" / name), *map(str, arguments)],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(extra_env or {})},
         )
 
     def test_source_composition_keeps_base_installed_and_luci_compile_only(self):
@@ -276,6 +276,59 @@ image:
         result = self.script("export-rootfs.py", "--source", self.workspace / "missing", "--output", self.workspace / "output/root.squashfs", "--record", self.workspace / "record.json")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.workspace / "record.json").exists())
+
+    def test_resolve_ib_artifact_metadata(self):
+        metadata = {"id": 16616885482, "name": "pogov4-imagebuilder-48968862740-1.tar.zst",
+                    "expired": False, "workflow_run": {"id": 48968862740}}
+        path = self.write("evidence/ib-artifact.json", json.dumps(metadata))
+        result = self.script("resolve-ib.py", "--artifact-id", "16616885482", "--metadata", path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(dict(line.split("=", 1) for line in result.stdout.splitlines()),
+                         {"run_id": "48968862740", "attempt": "1", "name": metadata["name"]})
+        metadata["name"] = "pogov4-imagebuilder-48968862740-2.tar.zst"
+        path.write_text(json.dumps(metadata))
+        result = self.script("resolve-ib.py", "--artifact-id", "16616885482", "--metadata", path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("attempt=2\n", result.stdout)
+
+    def test_resolve_ib_rejects_wrong_input_object(self):
+        valid = {"id": 42, "name": "pogov4-imagebuilder-123-1.tar.zst",
+                 "expired": False, "workflow_run": {"id": 123}}
+        cases = [
+            ("123", valid),
+            ("42,43", valid),
+            ("42", {**valid, "expired": True}),
+            ("42", {**valid, "name": "pogov4-images-123-1"}),
+            ("42", {**valid, "name": "pogov4-evidence-123-1.tar.gz"}),
+            ("42", {**valid, "name": "../pogov4-imagebuilder-123-1.tar.zst"}),
+            ("42", {**valid, "workflow_run": {"id": 124}}),
+            ("42", {**valid, "workflow_run": None}),
+        ]
+        for artifact_id, metadata in cases:
+            with self.subTest(artifact_id=artifact_id, metadata=metadata):
+                path = self.write("evidence/ib-artifact.json", json.dumps(metadata))
+                result = self.script("resolve-ib.py", "--artifact-id", artifact_id, "--metadata", path)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Cannot resolve ImageBuilder input", result.stderr)
+
+    def test_repack_report_records_selected_artifact_and_archive(self):
+        name = "pogov4-imagebuilder-123-2.tar.zst"
+        metadata = {"id": 42, "name": name, "expired": False, "workflow_run": {"id": 123},
+                    "digest": "sha256:" + hashlib.sha256(b"ib archive").hexdigest()}
+        self.write("evidence/ib-artifact.json", json.dumps(metadata))
+        self.write("work/downloads/" + name, b"ib archive")
+        result = self.script("report-repack.py", "--workspace", self.workspace, "--image", "luci",
+                             extra_env={"IB_ARTIFACT_ID": "42", "IB_ARTIFACT_NAME": name,
+                                        "SOURCE_RUN_ID": "123", "SOURCE_RUN_ATTEMPT": "2",
+                                        "GITHUB_REPOSITORY": ""})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = {row["item"]: row for row in json.loads(result.stdout)["observations"]}
+        self.assertEqual(rows["IB Artifact metadata"]["observed"], metadata)
+        self.assertEqual(rows["IB_ARTIFACT_ID"]["observed"], "42")
+        self.assertEqual(rows["SOURCE_RUN_ATTEMPT"]["observed"], "2")
+        self.assertEqual(rows["IB input archive SHA-256"]["observed"], hashlib.sha256(b"ib archive").hexdigest())
+        self.assertIsNotNone(rows["IB source workflow run"]["unavailable_reason"])
 
     def test_repack_report_retains_differences_as_observations(self):
         original = self.write("work/imagebuilder/build_dir/target-arm_xscale_musl_eabi/linux-kirkwood_generic/root.squashfs", b"original")

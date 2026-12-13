@@ -8,7 +8,7 @@
 
 ## 构建与后续部署顺序
 
-1. 先在本仓库运行源码构建，再使用本仓库生成的 ImageBuilder Run ID 和 attempt 构建 image=pogowrt-lab；核对构建日志、产物实际配置、软件包与禁用服务，保持现有报告只记录观察值的原则。
+1. 先在本仓库运行源码构建，再使用本仓库生成的 ImageBuilder Artifact ID（ib_artifact_id）构建 image=pogowrt-lab；核对构建日志、产物实际配置、软件包与禁用服务，保持现有报告只记录观察值的原则。
 2. 与 pogowrt 对照，确认仅有预期网络配置差异（构建生成内容另按实际记录），然后在独立实验介质上验证首次启动、无旧静态地址、DHCP 获取及网关/DNS/路由。
 原 pogowrt、luci 配方与内核构建不变；继续使用独立 RootFS 配方及 ImageBuilder，不引入配方继承框架。普通 RootFS 组装不再提供 ExitRD 专项 Layout 参数；该研究保留在老仓库。
 

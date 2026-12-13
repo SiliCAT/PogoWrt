@@ -6,7 +6,7 @@
 
 2026-12-12 从 [SiliCAT/pogowrt-root 冻结源码](https://github.com/SiliCAT/pogowrt-root/tree/2cabc80fbe533787d360803d0e6dbbe847bd5dc8) 按白名单提取 49 个文件（[Import a961a6b](https://github.com/SiliCAT/PogoWrt/commit/a961a6bb844a69d2ced5941ad6316d21cbd5bd53)）；全部 Git blob SHA 与模式一致。随后仅解除 ExitRD 专项组装、报告和测试耦合。原仓库、历史分支、实验工作流与证据原地保留，不因迁移而删除或改名。
 
-本仓库负责 Kernel、ImageBuilder、RootFS、通用 Layout 及实例配方；原生启动入口、内核配置、固定上游版本、软件包选择和实际配方文件不变。历史 [Run 39735742145](https://github.com/SiliCAT/pogowrt-root/actions/runs/39735742145) 及 [实验机配方 L01–L07](images/pogowrt-lab/README.md) 为来源证据，不代表新仓库构建或实机验收。新仓库先执行自己的源码构建，再使用其 IB Run ID/attempt 组装三种配方；不直接传入老仓库 Run ID。老仓库继续保留用于磨合和复现，后续清理另议。
+本仓库负责 Kernel、ImageBuilder、RootFS、通用 Layout 及实例配方；原生启动入口、内核配置、固定上游版本、软件包选择和实际配方文件不变。历史 [Run 39735742145](https://github.com/SiliCAT/pogowrt-root/actions/runs/39735742145) 及 [实验机配方 L01–L07](images/pogowrt-lab/README.md) 为来源证据，不代表新仓库构建或实机验收。新仓库先执行自己的源码构建，再使用其 IB Artifact ID 组装三种配方；不直接传入老仓库的 Artifact ID。老仓库继续保留用于磨合和复现，后续清理另议。
 
 ## 仓库结构和两个阶段
 
@@ -34,7 +34,7 @@ scripts/                    配置合成、IB 调用、镜像导出及观察报�
 tests/                      使用临时数据验证辅助工具
 ```
 
-`build.yml` 从固定源码、feeds 和配置生成基础镜像及 IB。`build-rootfs.yml` 根据用户指定的源码构建运行编号和尝试次数下载 IB，用当前选定分支中的组装配方生成外置 rootfs。两个工作流均只手动触发；不自动选择“最新 IB”，也不自动连锁启动。
+`build.yml` 从固定源码、feeds 和配置生成基础镜像及 IB。`build-rootfs.yml` 根据用户指定的 IB Artifact ID 下载 IB，用当前选定分支中的组装配方生成外置 rootfs。两个工作流均只手动触发；不自动选择“最新 IB”，也不自动连锁启动。
 
 ## 构建输入和能力
 
@@ -148,17 +148,16 @@ IB 由官方构建流程在 `bin/targets/kirkwood/generic/` 中生成。工作�
 
 ## 使用 ImageBuilder
 
-源码工作流完成后，记下该次运行页面 URL 中的运行编号，以及对应的尝试次数。运行编号不是提交号，也不是 Artifact ID；首次执行的尝试次数为 `1`。
+源码工作流完成后，在运行摘要的交付物表中找到 ImageBuilder 对应的 **Artifact ID**，不要填写 Kernel 镜像包的 Artifact ID、Workflow Run ID 或提交号。
 
 在 **Actions → Assemble rootfs from ImageBuilder → Run workflow** 中选择组装配方所在分支，填写：
 
 | 输入 | 含义 |
 |---|---|
 | `image` | 配方，`pogowrt`（默认）、`pogowrt-lab` 或 `luci` |
-| `source_run_id` | 已上传所需 IB 的源码构建运行编号 |
-| `source_run_attempt` | 该次构建的尝试次数，默认为 `1` |
+| `ib_artifact_id` | 本仓库中已上传的 ImageBuilder Artifact ID，例如首次源码构建的 `16616885482`（保留期内有效） |
 
-新工作流使用自动提供的 `github.token`，授予 `contents: read` 和 `actions: read`，从同一仓库的指定运行下载 `pogov4-imagebuilder-<run_id>-<run_attempt>.tar.zst`。下载动作固定为支持原始文件 artifact 的 `actions/download-artifact` v8 提交，无需另外配置个人令牌。来源 artifact 必须仍在 GitHub 保留期内。
+工作流使用自动提供的 `github.token`，授予 `contents: read` 和 `actions: read`，按 ID 查询同仓库 Artifact 元数据，保留原始响应 `evidence/ib-artifact.json`。解析 `workflow_run.id` 和实际文件名中的构建尝试次数，确认输入是 `pogov4-imagebuilder-<run_id>-<run_attempt>.tar.zst` 且 Run ID 一致、尚未过期。输入无法定位或类型错误属于输入解析失败，不是固件验收检查。随后固定版本的 `actions/download-artifact` v8 按 Artifact ID 和解析所得 Run ID 下载原始文件，摘要不一致时保留下载操作自身的错误。无需个人令牌，不自动选择最新 IB，不下载 Kernel 镜像包。Run ID、Attempt、Artifact 元数据和本地文件摘要继续记录于来源报告；用户不再填写旧的两项参数。
 
 解压后，`scripts/build-rootfs.py --image <配方名>` 合并 `configs/packages/base.list` 和 `images/<配方名>/packages.list`，调用官方 IB 的 `make image`。清单允许空行、`#` 注释和每行一个包名；重复名称只安装一次。包依赖由 IB 的包管理器计算。
 
@@ -218,7 +217,7 @@ make image PROFILE=cloudengines_pogoplugv4 \
 
 ## 开发与本地验证
 
-辅助脚本位于 `scripts/`，仅依赖 Python 标准库；ELF 信息采集调用宿主 `readelf`，来源运行元数据由宿主 `gh api` 采集。API 信息无法取得时记录原因，仍采集其他项目。工作流使用 `project/` 放置本仓库，源码阶段使用 `work/openwrt/`，组装阶段使用 `work/imagebuilder/`；`evidence/`、`artifacts/`、`delivery/` 分别存放证据、镜像副本和证据包。
+辅助脚本位于 `scripts/`，仅依赖 Python 标准库；ELF 信息采集调用宿主 `readelf`，来源运行元数据由宿主 `gh api` 采集。来源报告中 API 信息无法取得时记录原因，仍采集其他项目；若必需的 IB 输入解析或下载失败，执行操作如实报错。工作流使用 `project/` 放置本仓库，源码阶段使用 `work/openwrt/`，组装阶段使用 `work/imagebuilder/`；`evidence/`、`artifacts/`、`delivery/` 分别存放证据、镜像副本和证据包。
 
 报告行为和分阶段调用测试使用临时目录及模拟数据；分阶段调用测试还需要 GNU make。可执行：
 

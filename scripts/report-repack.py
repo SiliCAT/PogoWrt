@@ -31,9 +31,12 @@ def main():
     evidence = workspace / "evidence"
     report = Report()
     report.add("Selected image recipe", "Explicit registered RootFS recipe", args.image)
-    for name in ["GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "SOURCE_RUN_ID", "SOURCE_RUN_ATTEMPT"]:
-        report.add(name, "Record assembly and IB source context", os.environ.get(name), None if name in os.environ else "Variable was not supplied")
+    for name in ["GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "IB_ARTIFACT_ID", "IB_ARTIFACT_NAME", "SOURCE_RUN_ID", "SOURCE_RUN_ATTEMPT"]:
+        report.add(name, "Record assembly and IB source context", os.environ.get(name), None if os.environ.get(name) else "Variable was not supplied or resolved")
     report.observe("Assembly project HEAD", "Record the recipe revision", lambda: command_output(["git", "rev-parse", "HEAD"], cwd=project))
+
+    report.observe("IB Artifact metadata", "Metadata for the explicitly selected Artifact",
+                   lambda: json.loads((evidence / "ib-artifact.json").read_text()))
 
     def source_run():
         repository = os.environ["GITHUB_REPOSITORY"]
@@ -42,13 +45,20 @@ def main():
         data = json.loads(command_output(["gh", "api", f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}"]))
         return {key: data.get(key) for key in ["id", "run_attempt", "head_sha", "head_branch", "path", "event", "html_url"]}
 
-    if all(name in os.environ for name in ["GITHUB_REPOSITORY", "SOURCE_RUN_ID", "SOURCE_RUN_ATTEMPT"]):
+    if all(os.environ.get(name) for name in ["GITHUB_REPOSITORY", "SOURCE_RUN_ID", "SOURCE_RUN_ATTEMPT"]):
         report.observe("IB source workflow run", "Record source commit, workflow and attempt", source_run)
     else:
-        report.add("IB source workflow run", "Record source commit, workflow and attempt", unavailable_reason="Repository or source run inputs were not supplied")
-    archive = workspace / "work/downloads" / f"pogov4-imagebuilder-{os.environ.get('SOURCE_RUN_ID', '')}-{os.environ.get('SOURCE_RUN_ATTEMPT', '')}.tar.zst"
-    report.observe("IB input archive", "Selected run's standalone ImageBuilder", lambda: file_metadata(archive))
-    report.observe("IB input archive SHA-256", "Record the archive used by this assembly", lambda: digest(archive))
+        report.add("IB source workflow run", "Record source commit, workflow and attempt", unavailable_reason="Repository or source run metadata was not resolved")
+    def input_archive():
+        name = os.environ.get("IB_ARTIFACT_NAME")
+        if not name:
+            raise ObservationUnavailable("ImageBuilder Artifact name was not resolved")
+        return workspace / "work/downloads" / name
+
+    report.observe("IB input archive", "Selected Artifact's standalone ImageBuilder",
+                   lambda: file_metadata(input_archive()))
+    report.observe("IB input archive SHA-256", "Record the archive used by this assembly",
+                   lambda: digest(input_archive()))
     report.observe("Requested image packages", "Base package list plus selected recipe", lambda: image_packages(project, args.image))
     report.observe("Requested disabled services", "Services excluded from automatic startup", lambda: package_list(project / "images" / args.image / "disabled-services.list"))
     for relative in ["configs/packages/base.list", f"images/{args.image}/packages.list", f"images/{args.image}/disabled-services.list"]:

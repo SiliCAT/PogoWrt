@@ -12,14 +12,9 @@ on:
           - pogowrt
           - luci
           - pogowrt-lab
-      source_run_id:
-        description: 'Source build run ID that uploaded the ImageBuilder'
+      ib_artifact_id:
+        description: 'ImageBuilder Artifact ID (not Workflow Run ID or kernel Artifact ID)'
         required: true
-        type: string
-      source_run_attempt:
-        description: 'Source build attempt number'
-        required: true
-        default: '1'
         type: string
 
   workflow_call:
@@ -27,13 +22,9 @@ on:
       image:
         required: true
         type: string
-      source_run_id:
+      ib_artifact_id:
         required: true
         type: string
-      source_run_attempt:
-        required: false
-        type: string
-        default: '1'
 
 permissions:
   contents: read
@@ -41,8 +32,7 @@ permissions:
 
 env:
   IMAGE: ${{ inputs.image }}
-  SOURCE_RUN_ID: ${{ inputs.source_run_id }}
-  SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
+  IB_ARTIFACT_ID: ${{ inputs.ib_artifact_id }}
 
 jobs:
   assemble:
@@ -56,6 +46,25 @@ jobs:
           path: project
           persist-credentials: false
 
+      - name: Resolve selected ImageBuilder Artifact
+        id: ib
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/evidence"
+          if [[ ! "$IB_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Expected one numeric ImageBuilder Artifact ID.' >&2
+            exit 2
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$IB_ARTIFACT_ID" \
+            > "$GITHUB_WORKSPACE/evidence/ib-artifact.json"
+          python3 "$GITHUB_WORKSPACE/project/scripts/resolve-ib.py" \
+            --artifact-id "$IB_ARTIFACT_ID" \
+            --metadata "$GITHUB_WORKSPACE/evidence/ib-artifact.json" \
+            >> "$GITHUB_OUTPUT"
+
       - name: Install ImageBuilder host dependencies
         shell: bash
         run: |
@@ -68,20 +77,23 @@ jobs:
       - name: Download the selected standalone ImageBuilder
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: pogov4-imagebuilder-${{ inputs.source_run_id }}-${{ inputs.source_run_attempt }}.tar.zst
+          artifact-ids: ${{ inputs.ib_artifact_id }}
           path: work/downloads
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
-          run-id: ${{ inputs.source_run_id }}
+          run-id: ${{ steps.ib.outputs.run_id }}
+          digest-mismatch: error
 
       - name: Extract ImageBuilder
         shell: bash
+        env:
+          IB_ARTIFACT_NAME: ${{ steps.ib.outputs.name }}
         run: |
           set -euo pipefail
           umask 022
           mkdir -p "$GITHUB_WORKSPACE/work/imagebuilder"
           tar --zstd -xf \
-            "$GITHUB_WORKSPACE/work/downloads/pogov4-imagebuilder-${SOURCE_RUN_ID}-${SOURCE_RUN_ATTEMPT}.tar.zst" \
+            "$GITHUB_WORKSPACE/work/downloads/${IB_ARTIFACT_NAME}" \
             -C "$GITHUB_WORKSPACE/work/imagebuilder" --strip-components=1
 
       - name: Assemble selected rootfs
@@ -116,6 +128,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ steps.ib.outputs.run_id }}
+          SOURCE_RUN_ATTEMPT: ${{ steps.ib.outputs.attempt }}
+          IB_ARTIFACT_NAME: ${{ steps.ib.outputs.name }}
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/evidence"
@@ -168,6 +183,9 @@ jobs:
         if: ${{ always() }}
         shell: bash
         env:
+          SOURCE_RUN_ID: ${{ steps.ib.outputs.run_id }}
+          SOURCE_RUN_ATTEMPT: ${{ steps.ib.outputs.attempt }}
+          IB_ARTIFACT_NAME: ${{ steps.ib.outputs.name }}
           ROOTFS_URL: ${{ steps.rootfs.outputs.artifact-url }}
           ROOTFS_ID: ${{ steps.rootfs.outputs.artifact-id }}
           ROOTFS_DIGEST: ${{ steps.rootfs.outputs.artifact-digest }}
@@ -177,8 +195,9 @@ jobs:
         run: |
           set -euo pipefail
           {
-            printf 'IB 来源：%s，运行 %s，尝试 %s。\n\n' \
-              "$GITHUB_REPOSITORY" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT"
+            printf 'IB 来源：%s，Artifact ID %s，文件 %s，运行 %s，尝试 %s。\n\n' \
+              "$GITHUB_REPOSITORY" "$IB_ARTIFACT_ID" "${IB_ARTIFACT_NAME:-未取得}" \
+              "${SOURCE_RUN_ID:-未取得}" "${SOURCE_RUN_ATTEMPT:-未取得}"
             printf 'RootFS 配方：%s。\n\n' "$IMAGE"
             printf '|交付物|下载入口|Artifact ID|Artifact SHA-256|\n'
             printf '|---|---|---|---|\n'
